@@ -53,6 +53,25 @@ static uint8_t* next_buffer_ptr;
 // USB_MAX_ENDPOINTS Endpoints, direction TUSB_DIR_OUT for out and TUSB_DIR_IN for in.
 static struct hw_endpoint hw_endpoints[USB_MAX_ENDPOINTS][2];
 
+static struct {
+  uint8_t*  addr;
+  uint16_t  size;
+} hw_reserved_buffers[USB_MAX_ENDPOINTS][2];
+
+void tusb_pico_reserve_buffer(uint8_t ep_addr, uint16_t size)
+{
+  size = (size + 63)&~63;
+
+  const uint8_t num = tu_edpt_number(ep_addr);
+  const tusb_dir_t dir = tu_edpt_dir(ep_addr);
+  hw_reserved_buffers[num][dir].addr = next_buffer_ptr;
+  hw_reserved_buffers[num][dir].size = size;
+  next_buffer_ptr += size;
+
+  assert(((uintptr_t )next_buffer_ptr & 0b111111u) == 0);
+  hard_assert(hw_data_offset(next_buffer_ptr) <= USB_DPRAM_MAX);
+}
+
 // SOF may be used by remote wakeup as RESUME, this indicate whether SOF is actually used by usbd
 static bool _sof_enable = false;
 
@@ -75,8 +94,16 @@ static void _hw_endpoint_alloc(struct hw_endpoint* ep, uint8_t transfer_type) {
     size *= 2u;
   }
 
-  ep->hw_data_buf = next_buffer_ptr;
-  next_buffer_ptr += size;
+  const uint8_t num = tu_edpt_number(ep->ep_addr);
+  const tusb_dir_t dir = tu_edpt_dir(ep->ep_addr);
+  if(hw_reserved_buffers[num][dir].addr){
+    assert(size <= hw_reserved_buffers[num][dir].size);
+    ep->hw_data_buf = hw_reserved_buffers[num][dir].addr;
+  }
+  else {
+    ep->hw_data_buf = next_buffer_ptr;
+    next_buffer_ptr += size;
+  }
 
   assert(((uintptr_t) next_buffer_ptr & 0b111111u) == 0);
   uint dpram_offset = hw_data_offset(ep->hw_data_buf);
@@ -98,6 +125,13 @@ static void _hw_endpoint_close(struct hw_endpoint* ep) {
   *ep->buffer_control = 0;
   // Clear any endpoint state
   memset(ep, 0, sizeof(struct hw_endpoint));
+
+  {
+    const uint8_t num = tu_edpt_number(ep->ep_addr);
+    const tusb_dir_t dir = tu_edpt_dir(ep->ep_addr);
+    if(hw_reserved_buffers[num][dir].addr)
+      return;
+  }
 
   // Reclaim buffer space if all endpoints are closed
   bool reclaim_buffers = true;
